@@ -4,9 +4,13 @@ description: Use when operating deepgram-transcribe to transcribe audio, inspect
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-01 21:03
-  last_modified: 2026-11-22 14:18
+  last_modified: 2026-11-29 09:56
   status: current
 ---
+
+## Install the skill
+
+Run `deepgram-transcribe skill install <dir>` to fetch the configured skill and its companion files using Git. It creates missing parent directories, rejects an existing `<dir>/deepgram-transcribe`, and prints `installed: <path>` on success. Run `deepgram-transcribe help skill install` for argument help.
 
 ## Workflows
 

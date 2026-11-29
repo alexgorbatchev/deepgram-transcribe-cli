@@ -102,7 +102,17 @@ pub async fn entry(
     let result = if matches.get_flag("version") {
         writeln!(out, "{}", env!("CARGO_PKG_VERSION")).map_err(Into::into)
     } else if matches.subcommand_name() == Some("skill") {
-        out.write_all(args::SKILL.as_bytes()).map_err(Into::into)
+        if matches
+            .subcommand_matches("skill")
+            .and_then(|skill| skill.subcommand_name())
+            == Some("install")
+        {
+            cli_command_kit::write_skill(&command, &matches, &args::help_options(), &mut out)
+                .map(|_| ())
+                .map_err(Into::into)
+        } else {
+            out.write_all(args::SKILL.as_bytes()).map_err(Into::into)
+        }
     } else if let Some((name, sub)) = matches.subcommand()
         && sub.subcommand().is_none()
         && matches!(

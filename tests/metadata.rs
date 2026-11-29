@@ -68,3 +68,50 @@ async fn canonical_embedded_skill_and_every_help_path_match_live_interface_offli
         assert_eq!(out, args::SKILL.as_bytes());
     }
 }
+
+#[test]
+fn skill_install_help_and_existing_completion_work() {
+    let binary = env!("CARGO_BIN_EXE_deepgram-transcribe");
+    let install = std::process::Command::new(binary)
+        .env("AGENT", "0")
+        .args(["skill", "install", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(String::from_utf8(install.stdout).unwrap().contains("<dir>"));
+
+    let parent = std::path::Path::new(binary).parent().unwrap();
+    let collision = std::process::Command::new(binary)
+        .env("AGENT", "0")
+        .args(["skill", "install"])
+        .arg(parent)
+        .output()
+        .unwrap();
+    assert!(!collision.status.success());
+    let diagnostics = [collision.stdout, collision.stderr].concat();
+    assert!(
+        String::from_utf8(diagnostics)
+            .unwrap()
+            .contains("skill destination already exists")
+    );
+
+    let completion = std::process::Command::new(binary)
+        .env("AGENT", "0")
+        .args(["completion", "bash"])
+        .output()
+        .unwrap();
+    assert!(
+        completion.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completion.stderr)
+    );
+    assert!(
+        String::from_utf8(completion.stdout)
+            .unwrap()
+            .contains("complete ")
+    );
+}

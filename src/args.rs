@@ -8,6 +8,7 @@ pub const SKILL: &str = include_str!("../skills/deepgram-transcribe/SKILL.md");
 pub fn help_options() -> HelpOptions {
     let width = cli_command_kit::terminal_width();
     HelpOptions {
+        disable_completion: true,
         skill: Some(
             cli_command_kit::SkillSource::new(
                 "alexgorbatchev/deepgram-transcribe-cli-rust",

@@ -12,7 +12,7 @@ name = "deepgram-transcribe"
 path = "src/main.rs"
 
 [dependencies]
-cli-command-kit = { git = "https://github.com/alexgorbatchev/cli-command-kit-rust.git", rev = "dead4a60e08c7a84bc77ef329b220bfecd57627b" }
+cli-command-kit = { git = "https://github.com/alexgorbatchev/cli-command-kit-rust.git", rev = "e0c4b362ee18003dca18530b37f2dbcb5fc0069b" }
 cli-deps = { git = "https://github.com/alexgorbatchev/deps-rust.git", rev = "6aef62e44a87f65d31283a77b93925f456362069" }
 deepgram-transcription = { path = "crates/deepgram-transcription" }
 clap_complete = "4.6"
