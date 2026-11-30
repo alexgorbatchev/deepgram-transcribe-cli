@@ -1,25 +1,10 @@
-# Binaries and build outputs
+/target/
 /bin/
-/dist/
-*.exe
-*.exe?
-*.dll
-*.so
-*.dylib
-
-# Test artifacts
-coverage.out
-coverage.html
-*.test
-
-# Environment & temporary files
-.env
-.tmp/
-*.tmp
-.codegraph
-.pi-subagents
-.cache
-
-
-# Agent task worktrees
-.workspaces/
+/.tmp/
+/.cache/
+/.state/
+/.workspaces/
+/.codegraph/
+/.pi-subagents/
+*.sqlite-wal
+*.sqlite-shm

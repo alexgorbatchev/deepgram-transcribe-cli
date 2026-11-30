@@ -1,0 +1,31 @@
+[package]
+name = "deepgram-transcription"
+version = "3.1.0"
+edition = "2024"
+description = "Cached audio transcription, spending history, and Markdown or JSON reports for Deepgram"
+license = "MIT"
+authors = ["Alex Gorbatchev"]
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+cli-deps = { git = "https://github.com/alexgorbatchev/deps-rust.git", rev = "daefd71b465a73a396b8f677627e846b33e6e12e" }
+dirs = "7"
+hex = "0.4"
+jiff = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+axum = "0.8"
+url = "2"
+
+[lints.rust]
+unsafe_code = "forbid"

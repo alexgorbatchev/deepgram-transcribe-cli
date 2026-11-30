@@ -22,11 +22,11 @@
 
 # How it Really Works
 
-- Recordings are matched by their original contents. A cache hit can reuse a response made with a different model, language, speaker configuration, vocabulary or trimming settings (`--trim-mode`, `--trim-padding`, `--vad-*`, `--silence-*`, `--no-mono`, `--no-preprocess`). Use `--force` when changed options require a fresh, billable request; the fresh response is saved for exactly those options, so the next run with them is served it. Responses cached by version 3.0.0 or earlier are found by recording contents only, never as an exact match.
+- Recordings are matched by their original contents. A cache hit can reuse a response made with a different model, language, speaker configuration, vocabulary or trimming settings (`--trim-mode`, `--trim-padding`, `--vad-*`, `--silence-*`, `--no-mono`, `--no-preprocess`). Use `--force` when changed options require a fresh, billable request; the fresh response is saved for exactly those options, so the next run with them is served it. Responses cached by version 3.0.0 or earlier are found by recording contents only, never as an exact match; caches written by every earlier version stay readable.
 - `--no-cache` skips both cache reads and writes, including spending-history storage. `--force` skips reads but saves the fresh result.
 - Cache and history default to `$XDG_CACHE_HOME/deepgram-transcribe`, or `~/.cache/deepgram-transcribe` when that variable is unset. `--cache-dir` selects another directory. `cache clear` deletes the cached responses and history there without prompting.
 - Audio preparation cuts the parts of the recording that hold no speech, which lowers the billed duration, and merges the channels of what it keeps into one, which makes the upload smaller. Deepgram transcribes a request without multichannel as one channel, and the cost estimate follows the channel count its response reports, so merging alone is not done to save money: a recording that nothing is cut from is uploaded as it is, never re-encoded. Trimming measures both recordings by counting decoded samples, which stays exact for formats such as ADTS AAC whose length ffprobe can only estimate and works for recordings whose length ffprobe cannot read at all, such as live WebM captures. Re-encoding can increase bytes even when duration decreases; progress reports both. `--no-preprocess` and `--trim-mode none` upload the original recording.
-- `--trim-mode vad`, the default, runs the Silero VAD speech model inside the binary over a 16 kHz mono copy of the recording, so loud non-speech such as traffic or music is cut and quiet speech is kept. It processes audio roughly 50 times faster than real time on one CPU core, so an hour of audio adds about a minute. `--trim-mode silence` keeps everything louder than `--silence-threshold` instead, and `--trim-mode none` cuts nothing. Each kept range is widened by `--trim-padding` on both sides so that the edges of words survive.
+- `--trim-mode vad`, the default, runs the Silero VAD speech model inside the binary over a 16 kHz mono copy of the recording, so loud non-speech such as traffic or music is cut and quiet speech is kept. It processes audio several hundred times faster than real time on one CPU core, so an hour of audio adds a few seconds. `--trim-mode silence` keeps everything louder than `--silence-threshold` instead, and `--trim-mode none` cuts nothing. Each kept range is widened by `--trim-padding` on both sides so that the edges of words survive.
 - Cutting decodes the recording to raw samples and joins the kept sample ranges end to end. The decoded samples are streamed straight into the encoder and never written to disk. Prepared audio is uploaded as lossless 16-bit FLAC at the recording's sample rate, with its channels or one channel after the mono merge. FLAC adds no encoder start-up delay, so the upload lasts exactly as long as the kept ranges add up to and every kept range is exact to the sample. The last kept range ends where the decoded audio ends, not at the length ffprobe estimates, so formats without a duration index do not lose their tail.
 - Every word and utterance time from Deepgram is mapped back to the original recording before Markdown or JSON is written. A word that straddles a cut is placed in the kept range that holds most of it and clipped to that range, so a word never covers removed audio. An utterance keeps its own start and end, so it can span removed audio. Cached responses keep the kept ranges they were transcribed with, so a cache hit maps exactly as the original run did. A preprocessed cached response that has no kept ranges on record cannot be mapped: with `--format json` it is transcribed again, billed, and saved with its ranges, and the reason is printed on stderr; Markdown serves it with a warning that its times may be on the trimmed audio.
 - When the speech model or the volume threshold finds nothing worth keeping, nothing is uploaded or billed: a warning is printed and the transcript is empty. Its JSON has an empty `request_id`, a `transcribed_duration` and `cost_estimate_usd` of `0`, an empty `kept_ranges` array and no words or utterances. The empty transcript is neither cached nor recorded in history, so a later run checks the recording again.
@@ -34,13 +34,15 @@
 - Temporary prepared audio is written in the operating system's temporary directory and removed when discarded or after success, errors, or cancellation with Ctrl-C/SIGTERM. Forced termination such as SIGKILL cannot run cleanup. Missing or outdated ffmpeg or ffprobe, or a version banner that cannot be read, produces a warning naming the program and the reason, and the original audio is uploaded. Release numbers are read from distribution and build banners such as `7.1.1-1+b1` and `n9.0.2-47-g…`, and master-branch builds such as `N-118000-g…` count as current; a failure during encoding stops the command. A recording ffprobe cannot read is uploaded as it is, with a warning.
 - A fresh transcription sends the audio, model, language and keyterms to Deepgram. Speaker labeling, punctuation, readable formatting and utterance segmentation are requested by default. `--no-diarize` disables speaker labeling.
 - A run estimates cost from the duration and channel count Deepgram reports processing and rates included in the binary. A response that does not report its channels is estimated with the uploaded audio's channel count, which ffprobe reads even when nothing is prepared, and otherwise with one. Models without a known rate show an unknown estimate. `job list` and `job inspect` query Deepgram for unresolved billed charges when credentials are available, then save those charges locally. Pending charges appear as `not billed yet`; totals cover the jobs displayed.
-- The transcript, explicitly requested help and `skill` instructions go to stdout. Progress, warnings and errors go to stderr. A successful command exits with code `0`; a command error exits with code `1`.
+- The transcript, explicitly requested help and `skill` instructions go to stdout. Progress, warnings and errors go to stderr. A successful command exits with code `0`, a command error with code `1`, and cancellation by Ctrl-C or SIGTERM with code `130`. Printed messages and fields fold the home directory to `~`; transcripts and history keep real paths.
 - `AGENT=1`, `true` or `yes` selects TSV listings, flat detail fields and compact diagnostics. Transcript Markdown, transcript JSON and `skill` output stay the same in both modes. Agent help begins with an instruction to run `AGENT=1 deepgram-transcribe skill`.
+- Each upload is one attempt: it is never retried, and redirects are refused, so a paid request is not repeated. A cancelled or failed request does not prove that Deepgram did not bill it.
+- A segment Deepgram returned without a speaker, as with `--no-diarize`, is shown as `Speaker unknown` and is distinct from speaker 0. `cache status` counts reusable responses and leaves out history-only entries. New cache files are readable only by their owner; a rewritten file keeps its permissions.
 - `dependency install` and `dependency update` invoke the host package manager and can change packages outside the tool's managed directory. The update command requests installation of declared packages; whether that upgrades an existing installation depends on the package manager.
 
 # Installation
 
-Download the prebuilt binary for your platform from the [latest release](https://github.com/alexgorbatchev/deepgram-transcribe-cli/releases/latest), replacing `X.X.X` below with the version shown on that page.
+Download the prebuilt binary for your platform from [GitHub Releases](https://github.com/alexgorbatchev/deepgram-transcribe-cli/releases/latest), replacing `X.X.X` below with the version shown on that page. Releases cover Linux, macOS and Windows on amd64 and arm64. Contributor build instructions are in [AGENTS.md](AGENTS.md).
 
 ```bash
 # macOS (Apple Silicon)
@@ -107,7 +109,7 @@ Global flags:
 
 | Flag | Short | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--api-key <key>` | | Empty; uses `DEEPGRAM_API_KEY` | Deepgram credentials |
+| `--api-key <string>` | | Empty; uses `DEEPGRAM_API_KEY` | Deepgram credentials |
 | `--cache-dir <path>` | | Empty; resolves to the XDG cache directory or `~/.cache/deepgram-transcribe` | Response cache and history directory |
 
 `deepgram-transcribe`:
@@ -216,6 +218,7 @@ The `--vad-*` flags are accepted only with `--trim-mode vad`, and `--silence-*` 
 | `dependency install` | Request the shared ffmpeg package for missing or outdated tools |
 | `dependency update` | Request host-package-manager installation for declared programs |
 | `skill` | Print the Skills CLI install command and the skill's URL |
+| `skill install <dir>` | Download the skill into a directory with Git |
 | `help [command]` | Print help for a command path |
 | `completion bash\|zsh\|fish\|powershell` | Print a shell completion script |
 
@@ -231,6 +234,10 @@ AGENT=1 deepgram-transcribe job list --limit 10
 ```
 
 The skill covers all commands, generated shell completion commands, argument and flag contracts, environment variables, output formats, errors and side effects. It is published at [`skills/deepgram-transcribe/SKILL.md`](skills/deepgram-transcribe/SKILL.md).
+
+# History
+
+Versions up to 3.0.0 were written in Go. The last Go revision is on the [`go-legacy`](https://github.com/alexgorbatchev/deepgram-transcribe-cli/tree/go-legacy) branch.
 
 # License
 
