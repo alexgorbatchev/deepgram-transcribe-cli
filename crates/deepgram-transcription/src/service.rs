@@ -75,7 +75,7 @@ impl Service {
                     body: String::from_utf8_lossy(&body).into_owned(),
                 });
             }
-            Ok(serde_json::from_slice(&body)?)
+            serde_json::from_slice(&body).map_err(Error::Response)
         })
         .await
     }
@@ -97,6 +97,7 @@ impl Service {
             .post(self.endpoint("v1/listen")?)
             .query(&options.query_pairs())
             .header(reqwest::header::CONTENT_TYPE, mime)
+            .header(reqwest::header::CONTENT_LENGTH, audio.len())
             .body(audio);
         self.send(request, cancel).await
     }
@@ -120,7 +121,7 @@ impl Service {
         let project = projects
             .projects
             .first()
-            .ok_or_else(|| Error::Missing("Deepgram project for this API key".into()))?;
+            .ok_or_else(|| Error::Missing("no projects found for API key".into()))?;
         let mut endpoint = self.endpoint("v1/projects/")?;
         endpoint
             .path_segments_mut()
@@ -137,7 +138,8 @@ impl Service {
             .filter(|value| value.is_finite() && *value >= 0.0)
             .ok_or_else(|| {
                 Error::Missing(
-                    "actual billed cost; request logging may be pending or disabled".into(),
+                    "request log details unavailable; request logging may be pending or disabled"
+                        .into(),
                 )
             })
     }

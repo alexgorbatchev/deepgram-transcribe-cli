@@ -34,6 +34,11 @@ impl RequestOptions {
         }
     }
 
+    /// Whether the request asks for speaker labels.
+    pub fn diarized(&self) -> bool {
+        !self.diarize_model.is_empty()
+    }
+
     pub fn keyterms(&self) -> Vec<&str> {
         self.terms
             .iter()
@@ -44,10 +49,10 @@ impl RequestOptions {
 
     pub fn query_pairs(&self) -> Vec<(&str, &str)> {
         let mut pairs = vec![("model", self.effective_model())];
-        if !self.language.trim().is_empty() {
-            pairs.push(("language", self.language.trim()));
+        if !self.language.is_empty() {
+            pairs.push(("language", &self.language));
         }
-        if !self.diarize_model.is_empty() {
+        if self.diarized() {
             pairs.push(("diarize_model", &self.diarize_model));
         }
         for (key, enabled) in [
@@ -67,6 +72,8 @@ impl RequestOptions {
             "keywords"
         };
         pairs.extend(self.keyterms().into_iter().map(|term| (term_key, term)));
+        // Sorted by name, keeping the order of repeated terms.
+        pairs.sort_by_key(|(key, _)| *key);
         pairs
     }
 }

@@ -1,19 +1,24 @@
-use crate::{Context, Error, output};
-use cli_command_kit::{Mode, clap::ArgMatches};
+use crate::{Context, Error, clock, output::Printer};
+use cli_command_kit::clap::ArgMatches;
 use deepgram_transcription::{
     cache::{Cache, JobRecord},
+    cost,
     markdown::format_seconds,
     service::Service,
 };
 use futures::{StreamExt, stream};
-use std::io::Write;
 use tokio_util::sync::CancellationToken;
+
+/// Shown for a job whose real charge Deepgram has not published yet.
+const PENDING: &str = "not billed yet";
+
+/// Fills in what Deepgram really charged for any record that still carries an
+/// estimate, and saves the answer so it is asked for only once.
 async fn refresh(
     records: Vec<JobRecord>,
     service: Option<Service>,
     cache: &Cache,
-    err: &mut dyn Write,
-    mode: Mode,
+    printer: &mut Printer<'_>,
     cancel: &CancellationToken,
 ) -> Result<Vec<JobRecord>, Error> {
     let Some(service) = service else {
@@ -22,13 +27,13 @@ async fn refresh(
     let requests = records.into_iter().map(|mut record| {
         let service = service.clone();
         async move {
-            let result = if record.cost_is_actual {
+            let result = if record.cost_is_actual || record.request_id.is_empty() {
                 None
             } else {
                 Some(service.actual_cost(&record.request_id, cancel).await)
             };
             if let Some(Ok(cost)) = result.as_ref() {
-                record.cost_usd = format!("${cost:.3}");
+                record.cost_usd = cost::format_usd(*cost);
                 record.cost_is_actual = true;
             }
             (record, result)
@@ -40,171 +45,172 @@ async fn refresh(
         match result {
             Some(Ok(_)) => {
                 if let Err(error) = cache.save_record(record.clone()) {
-                    output::status(
-                        err,
-                        mode,
-                        "WARN",
-                        &format!("Could not save billed history: {error}"),
-                    )?;
+                    printer.warn(&format!(
+                        "The billed cost for {} could not be saved: {error}",
+                        record.request_id
+                    ))?;
                 }
             }
             Some(Err(deepgram_transcription::Error::Cancelled)) => {
                 return Err(deepgram_transcription::Error::Cancelled.into());
             }
-            Some(Err(error)) if mode == Mode::Agent => {
-                output::status(
-                    err,
-                    mode,
-                    "INFO",
-                    &format!("{} charge pending: {error}", record.request_id),
-                )?;
-            }
-            None | Some(Err(_)) => {}
+            Some(Err(error)) => printer.detail(&format!(
+                "cost lookup failed for {}: {error}",
+                record.request_id
+            ))?,
+            None => {}
         }
         records.push(record);
     }
     Ok(records)
 }
+
 pub async fn run(
     global: &ArgMatches,
     args: &ArgMatches,
     context: &Context,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    mode: Mode,
+    printer: &mut Printer<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
     let cache = context.cache(global);
-    let (verb, args) = args.subcommand().expect("verb");
-    let records = if verb == "inspect" {
-        vec![
-            cache
-                .find_target(args.get_one::<String>("target").expect("required"))
-                .map_err(|error| {
-                    Error::Message(format!(
-                        "{error}; use deepgram-transcribe job list to find a recorded request"
-                    ))
-                })?,
-        ]
-    } else {
-        let mut records = cache.records()?;
-        let limit = *args.get_one::<u32>("limit").expect("default");
-        if limit > 0 {
-            records.truncate(limit as usize);
+    let service = context.service(global)?;
+    match args.subcommand().expect("verb") {
+        ("inspect", args) => {
+            let target = args.get_one::<String>("target").expect("required");
+            let record = cache.find_target(target).map_err(|error| {
+                Error::hinted(
+                    Error::context(format!("looking up {target:?}"), error.into()),
+                    "Run `deepgram-transcribe job list` to see the recordings that have been transcribed.",
+                )
+            })?;
+            let records = refresh(vec![record], service, &cache, printer, cancel).await?;
+            inspect(&records[0], context, printer)
         }
-        records
-    };
-    if records.is_empty() {
-        output::status(err, mode, "INFO", "No transcriptions recorded")?;
-        return Ok(());
+        (_, args) => {
+            let mut records = cache.records()?;
+            if records.is_empty() {
+                printer.status("No transcriptions have been made yet.")?;
+                return Ok(());
+            }
+            let limit = *args.get_one::<i64>("limit").expect("default");
+            if let Some(limit) = usize::try_from(limit).ok().filter(|limit| *limit > 0) {
+                records.truncate(limit);
+            }
+            let records = refresh(records, service, &cache, printer, cancel).await?;
+            list(&records, printer)
+        }
     }
-    let records = refresh(records, context.service(global)?, &cache, err, mode, cancel).await?;
-    if verb == "inspect" {
-        let record = &records[0];
-        let cost = if record.cost_is_actual {
-            record.cost_usd.clone()
-        } else if record.cost_usd.starts_with('$') {
-            format!("not billed yet (estimated at {})", record.cost_usd)
-        } else {
-            "not billed yet".into()
-        };
-        output::fields(
-            out,
-            mode,
+}
+
+fn list(records: &[JobRecord], printer: &mut Printer<'_>) -> Result<(), Error> {
+    let rows: Vec<_> = records
+        .iter()
+        .map(|record| {
             vec![
-                ("file", record.filename.clone()),
-                ("original_path", record.filepath.clone()),
-                ("request_id", record.request_id.clone()),
-                (
-                    "timestamp",
-                    record
-                        .timestamp
-                        .map_or_else(|| "unknown".into(), |t| t.to_rfc3339()),
+                record.timestamp.map_or_else(
+                    || "unknown".into(),
+                    |timestamp| clock::shown(&timestamp, &jiff::tz::TimeZone::UTC, false),
                 ),
-                ("duration", format_seconds(record.duration_seconds)),
-                ("channels", record.channels.to_string()),
-                ("model", record.model.clone()),
-                ("preprocessing_requested", record.preprocessed.to_string()),
-                (
-                    "speaker_labels",
-                    if record.diarize_model.is_empty() {
-                        "not requested".into()
-                    } else {
-                        record.diarize_model.clone()
-                    },
-                ),
-                ("keyterms", record.terms.join(", ")),
-                ("cost", cost),
-            ],
-        )?;
-    } else {
-        let rows = records
-            .iter()
-            .map(|r| {
-                vec![
-                    r.timestamp.map_or_else(
-                        || "unknown".into(),
-                        |t| t.format("%Y-%m-%d %H:%M").to_string(),
-                    ),
-                    r.filename.clone(),
-                    format_seconds(r.duration_seconds),
-                    r.channels.to_string(),
-                    r.model.clone(),
-                    if r.cost_is_actual {
-                        r.cost_usd.clone()
-                    } else {
-                        "not billed yet".into()
-                    },
-                    r.request_id.clone(),
-                ]
-            })
-            .collect();
-        output::table(
-            out,
-            mode,
-            &[
-                "date",
-                "file",
-                "duration",
-                "channels",
-                "model",
-                "cost",
-                "request_id",
-            ],
-            rows,
-        )?;
-        let duration = records.iter().map(|r| r.duration_seconds).sum::<f64>();
-        let actual = records.iter().filter(|r| r.cost_is_actual).count();
-        let billed = records
-            .iter()
-            .filter(|r| r.cost_is_actual)
-            .filter_map(|r| {
-                r.cost_usd
-                    .trim()
-                    .trim_start_matches('$')
-                    .parse::<f64>()
-                    .ok()
-            })
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .sum::<f64>();
-        output::fields(
-            out,
-            mode,
-            vec![
-                ("jobs", records.len().to_string()),
-                ("total_duration", format_seconds(duration)),
-                (
-                    "total_billed",
-                    if actual == 0 {
-                        "not billed yet".into()
-                    } else if actual < records.len() {
-                        format!("${billed:.3} ({actual}/{} billed)", records.len())
-                    } else {
-                        format!("${billed:.3}")
-                    },
-                ),
-            ],
-        )?;
+                record.filename.clone(),
+                format_seconds(record.duration_seconds),
+                record.channels.to_string(),
+                record.model.clone(),
+                if record.cost_is_actual {
+                    record.cost_usd.clone()
+                } else {
+                    PENDING.into()
+                },
+                record.request_id.clone(),
+            ]
+        })
+        .collect();
+    printer.table(
+        &[
+            "Date",
+            "File",
+            "Duration",
+            "Channels",
+            "Model",
+            "Cost",
+            "Request ID",
+        ],
+        &rows,
+    )?;
+    printer.blank()?;
+
+    let billed: Vec<_> = records
+        .iter()
+        .filter(|record| record.cost_is_actual)
+        .collect();
+    let total: f64 = billed
+        .iter()
+        .filter_map(|record| {
+            let amount = record.cost_usd.trim().trim_start_matches('$');
+            amount.parse::<f64>().ok()
+        })
+        .filter(|amount| amount.is_finite() && *amount >= 0.0)
+        .sum();
+    let duration: f64 = records.iter().map(|record| record.duration_seconds).sum();
+    printer.fields(&[
+        ("Transcriptions", records.len().to_string()),
+        ("Total duration", format_seconds(duration)),
+        (
+            "Total billed",
+            if billed.is_empty() {
+                PENDING.into()
+            } else if billed.len() == records.len() {
+                format!("${total:.3}")
+            } else {
+                format!(
+                    "${total:.3}, covering {} of {} transcriptions",
+                    billed.len(),
+                    records.len()
+                )
+            },
+        ),
+    ])?;
+    Ok(())
+}
+
+fn inspect(record: &JobRecord, context: &Context, printer: &mut Printer<'_>) -> Result<(), Error> {
+    printer.heading("Transcription details")?;
+    let mut fields = vec![("File name", record.filename.clone())];
+    if !record.filepath.is_empty() {
+        fields.push(("Original path", record.filepath.clone()));
     }
+    fields.push(("Request ID", record.request_id.clone()));
+    if let Some(timestamp) = record.timestamp {
+        fields.push((
+            "Transcribed at",
+            clock::shown(&timestamp, context.now.time_zone(), true),
+        ));
+    }
+    fields.extend([
+        ("Duration", format_seconds(record.duration_seconds)),
+        ("Channels", record.channels.to_string()),
+        ("Preprocessing requested", record.preprocessed.to_string()),
+        ("Model", record.model.clone()),
+        (
+            // The diarizers disagree about where a speaker ends, so comparing
+            // transcripts needs to know which one ran.
+            "Speaker labels",
+            if record.diarize_model.is_empty() {
+                "not requested".into()
+            } else {
+                format!("{} diarizer", record.diarize_model)
+            },
+        ),
+        (
+            "Cost",
+            if record.cost_is_actual {
+                record.cost_usd.clone()
+            } else if matches!(record.cost_usd.as_str(), "" | cost::UNKNOWN) {
+                PENDING.into()
+            } else {
+                format!("{PENDING}, estimated at {}", record.cost_usd)
+            },
+        ),
+    ]);
+    printer.fields(&fields)?;
     Ok(())
 }

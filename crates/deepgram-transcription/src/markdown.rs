@@ -1,5 +1,4 @@
 use crate::Response;
-use chrono::{DateTime, Utc};
 use std::fmt::Write;
 
 #[derive(Clone, Debug, Default)]
@@ -9,14 +8,19 @@ pub struct MetaInfo {
     pub model: String,
     pub diarized: bool,
     pub keyterms: Vec<String>,
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<jiff::ZonedDateTime>,
+    /// The original recording's length in seconds, or zero when not measured.
+    /// When it differs from what Deepgram transcribed, both are shown, because
+    /// trimming made the upload shorter.
+    pub source_duration: f64,
 }
 
 pub fn format_seconds(seconds: f64) -> String {
-    let Ok(duration) = std::time::Duration::try_from_secs_f64(seconds) else {
+    if !seconds.is_finite() || seconds < 0.0 {
         return "unknown".into();
-    };
-    let seconds = duration.as_secs();
+    }
+    // Whole nanoseconds, so a value a rounding error below a second stays below it.
+    let seconds = (seconds * 1e9) as u64 / 1_000_000_000;
     if seconds >= 3600 {
         format!(
             "{:02}:{:02}:{:02}",
@@ -38,24 +42,29 @@ pub fn format(response: Option<&Response>, meta: &MetaInfo) -> String {
         "# Transcript: {}\n\n## Metadata\n\n| Property | Value |\n| :--- | :--- |\n",
         meta.filename.replace(['\r', '\n'], " ")
     );
-    if let Some(timestamp) = meta.timestamp {
+    if let Some(timestamp) = &meta.timestamp {
         writeln!(
             out,
             "| **Date** | {} |",
-            timestamp.format("%Y-%m-%d %H:%M:%S UTC")
+            timestamp.strftime("%Y-%m-%d %H:%M:%S %Z")
         )
         .unwrap();
     }
     if !meta.file_size.is_empty() {
         writeln!(out, "| **File Size** | {} |", table_text(&meta.file_size)).unwrap();
     }
-    if let Some(response) = response.filter(|response| response.metadata.duration > 0.0) {
-        writeln!(
-            out,
-            "| **Duration** | {} |",
-            format_seconds(response.metadata.duration)
-        )
-        .unwrap();
+    let transcribed = response.map_or(0.0, |response| response.metadata.duration);
+    let measured = meta.source_duration > 0.0;
+    let duration = if measured {
+        meta.source_duration
+    } else {
+        transcribed
+    };
+    if duration > 0.0 {
+        writeln!(out, "| **Duration** | {} |", format_seconds(duration)).unwrap();
+    }
+    if measured && transcribed > 0.0 && transcribed != meta.source_duration {
+        writeln!(out, "| **Transcribed** | {} |", format_seconds(transcribed)).unwrap();
     }
     if !meta.model.is_empty() {
         writeln!(out, "| **Model** | `{}` |", table_text(&meta.model)).unwrap();

@@ -88,6 +88,7 @@ async fn request_preserves_auth_body_current_diarizer_and_keyword_dialects() {
             .collect();
         assert!(pairs.contains(&("diarize_model".into(), "latest".into())));
         assert!(!pairs.iter().any(|(key, _)| key == "diarize"));
+        assert!(pairs.is_sorted_by_key(|(name, _)| name));
         let keyword = if model == "nova-2" {
             "keywords"
         } else {
@@ -132,10 +133,18 @@ async fn failures_are_typed_single_attempt_and_cancellable() {
     assert!(matches!(error, Error::Api { status:429, ref body } if body == "credits exhausted"));
     assert_eq!(seen.0.lock().unwrap().len(), 1);
     assert!(
-        service
-            .transcribe(b"invalid".to_vec(), "audio/wav", &options, &token)
-            .await
-            .is_err()
+        error
+            .to_string()
+            .starts_with("deepgram API returned HTTP 429: credits exhausted")
+    );
+    let error = service
+        .transcribe(b"invalid".to_vec(), "audio/wav", &options, &token)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("decoding response JSON: EOF while parsing")
     );
     let mut service = service;
     service.timeout = Duration::from_millis(10);
@@ -145,6 +154,17 @@ async fn failures_are_typed_single_attempt_and_cancellable() {
             .await,
         Err(Error::Deadline)
     ));
+    let unreachable = Service::new("http://127.0.0.1:1", "fixture-key").unwrap();
+    let error = unreachable
+        .transcribe(Vec::new(), "", &options, &token)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("executing request to Deepgram: error sending request: "),
+        "{error}"
+    );
+    assert!(!error.contains("model="));
     token.cancel();
     assert!(matches!(
         service
@@ -219,7 +239,7 @@ async fn billing_distinguishes_zero_missing_pending_denied_and_malformed_logs() 
     ));
     assert!(matches!(
         service.actual_cost("malformed", &cancel).await,
-        Err(Error::Json(_))
+        Err(Error::Response(_))
     ));
     for request in ["", ".", "..", "../escape", "x?key", "x#fragment"] {
         assert!(matches!(

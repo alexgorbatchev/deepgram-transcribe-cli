@@ -9,9 +9,10 @@ Source: Alex Gorbatchev's MIT-licensed [deepgram-transcribe-cli](https://github.
 | JSON and current API records | Serde / Serde JSON | Typed fields plus lossless unknown-field maps; optional billing fields remain genuinely optional. |
 | SHA-256 request identities | SHA2 | Structured complete request keys, distinct source-content keys. |
 | Cache and audio transactions | Tempfile | Private same-directory publication and owned temporary-file cleanup. |
-| External commands and dependencies | Sibling `cli-deps` | Existing typed command runner and cancellation contract. |
-| Dates and cache location | Chrono / Dirs | UTC timestamps and native home discovery with explicit XDG preference. |
+| External commands and dependencies | `cli-deps`, Tokio processes | Typed command runner and cancellation contract; piped decoders and encoder in their own process group. |
+| govad | `vad` module with the same weights | No maintained pure-Rust crate runs these weights without an ONNX runtime, and identical probabilities keep kept ranges and cache identities stable. |
+| Dates and cache location | Chrono / Jiff / Dirs | Timestamps at their stored offset, named local zones and native home discovery with explicit XDG preference. |
 
 Current behavior follows Deepgram's [diarization contract](https://developers.deepgram.com/docs/diarization), [prerecorded API](https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded) and [published pricing](https://deepgram.com/pricing), inspected on 2026-10-14. Nova-3 monolingual costs $0.0043/minute/channel, multilingual $0.0052, Whisper $0.0048, with $0.0013 for keyterm prompting. Smart formatting and prerecorded diarization are included. Estimates are not proof of a billed charge.
 
-The source's incomplete concatenated request identity is replaced with structured complete options. Cache status can count actual responses separately from history-only entries. Unknown speakers stay unknown. Original billable history is preserved, corrupt cache data is not silently overwritten and root/home symlink aliases cannot be cleared. UTF-8 preprocessing paths are checked rather than silently rewritten.
+Request identities hash the same length-prefixed fields as the last Go revision, so existing caches match exactly. Cache status can count actual responses separately from history-only entries. Unknown speakers stay unknown. Original billable history is preserved, corrupt cache data is not silently overwritten and root/home symlink aliases cannot be cleared. UTF-8 preprocessing paths are checked rather than silently rewritten.

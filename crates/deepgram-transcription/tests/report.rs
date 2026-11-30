@@ -64,9 +64,9 @@ fn markdown_channel_fallback_empty_input_and_metadata_are_rendered() {
             file_size: "5 | MB".into(),
             model: "custom|model".into(),
             timestamp: Some(
-                chrono::DateTime::parse_from_rfc3339("2026-10-14T12:00:00Z")
-                    .unwrap()
-                    .to_utc(),
+                "2026-10-14T12:00:00-07:00[America/Los_Angeles]"
+                    .parse()
+                    .unwrap(),
             ),
             keyterms: vec!["A|B".into()],
             ..Default::default()
@@ -75,7 +75,7 @@ fn markdown_channel_fallback_empty_input_and_metadata_are_rendered() {
         assert!(out.ends_with(expected));
         assert!(out.contains("file name"));
         assert!(out.contains("5 \\| MB"));
-        assert!(out.contains("2026-10-14 12:00:00 UTC"));
+        assert!(out.contains("2026-10-14 12:00:00 PDT"));
         assert!(out.contains("A\\|B"));
     }
     let empty =
@@ -106,7 +106,15 @@ fn markdown_groups_adjacent_speakers_and_preserves_unknown_speaker_identity() {
     assert!(report.contains("### Speaker 0 (00:00 - 00:05)\n\nFirst.\n\nSecond."));
     assert!(report.contains("### Speaker unknown (00:05 - 00:06)"));
     assert!(report.contains("*(and 2 more)*"));
+    assert!(!report.contains("Transcribed"));
+    let trimmed = MetaInfo {
+        source_duration: 7200.0,
+        ..meta
+    };
+    let report = format(Some(&response), &trimmed);
+    assert!(report.contains("| **Duration** | 02:00:00 |\n| **Transcribed** | 01:01:01 |"));
     assert_eq!(format_seconds(65.9), "01:05");
+    assert_eq!(format_seconds(59.999_999_999_9), "00:59");
     assert_eq!(format_seconds(-1.0), "unknown");
     assert!(format(None, &MetaInfo::default()).contains("No transcript data available"));
 }

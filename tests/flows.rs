@@ -1,179 +1,164 @@
-use async_trait::async_trait;
-use cli_command_kit::Mode;
-use cli_deps::{CancellationToken, CommandRunner};
-use deepgram_transcribe_cli::{Context, entry};
-use deepgram_transcription::{
-    RequestOptions,
-    cache::{Cache, Envelope, JobRecord, request_key, source_key},
-};
-use std::sync::{Arc, Mutex};
+mod support;
 
-#[derive(Default)]
-struct Runner {
-    calls: Mutex<Vec<String>>,
-    missing: bool,
-}
-#[async_trait]
-impl CommandRunner for Runner {
-    async fn run(
-        &self,
-        name: &str,
-        args: &[String],
-        _: &CancellationToken,
-    ) -> cli_deps::Result<Vec<u8>> {
-        self.calls.lock().unwrap().push(name.into());
-        if self.missing {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
-        }
-        if args == ["-version"] {
-            return Ok(format!("{name} version 7.1.1 Copyright fixture").into_bytes());
-        }
-        if name == "ffmpeg" {
-            std::fs::write(args.last().unwrap(), b"larger processed audio")?;
-            return Ok(vec![]);
-        }
-        Ok(format!(
-            "{{\"streams\":[{{\"duration\":\"{}\"}}]}}",
-            if args.last().unwrap().contains("transcribe-proc-") {
-                5
-            } else {
-                10
-            }
-        )
-        .into_bytes())
-    }
-}
-fn context(root: &std::path::Path, runner: Arc<Runner>) -> Context {
-    Context {
-        default_cache: root.join("cache"),
-        managed_bin: root.join("bin"),
-        temporary_audio: root.join("prepared"),
-        endpoint: "http://127.0.0.1:1".into(),
-        api_key: String::new(),
-        runner,
-        now: chrono::DateTime::parse_from_rfc3339("2026-10-14T18:00:00Z")
-            .unwrap()
-            .to_utc(),
-    }
-}
-async fn invoke(context: &Context, args: &[&str], mode: Mode) -> (u8, String, String) {
-    let mut out = vec![];
-    let mut err = vec![];
-    let code = entry(
-        std::iter::once("deepgram-transcribe")
-            .chain(args.iter().copied())
-            .map(Into::into),
-        || Ok(context.clone()),
-        &mut out,
-        &mut err,
-        mode,
-        &CancellationToken::new(),
-    )
-    .await;
-    (
-        code,
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
-    )
-}
-fn response() -> deepgram_transcription::Response {
-    serde_json::from_value(serde_json::json!({"metadata":{"request_id":"original","duration":12.5,"channels":1},"results":{"channels":[],"utterances":[{"start":0,"end":1,"speaker":1,"transcript":"Saved speech"}]}})).unwrap()
-}
-#[tokio::test]
-async fn cache_hits_are_offline_preserve_billed_history_and_use_original_metadata() {
-    let root = tempfile::tempdir().unwrap();
-    let runner = Arc::new(Runner::default());
-    let context = context(root.path(), runner.clone());
-    let input = root.path().join("talk.wav");
-    std::fs::write(&input, b"audio").unwrap();
-    let options = RequestOptions {
-        model: "nova-2".into(),
-        terms: vec!["OriginalVocabulary".into()],
-        ..Default::default()
-    };
-    let key = request_key(b"audio", &options).unwrap();
-    let record = JobRecord {
-        request_id: "original".into(),
-        sha256: key.clone(),
-        source_sha256: source_key(b"audio"),
-        model: "nova-2".into(),
-        terms: options.terms,
-        diarize_model: "latest".into(),
-        cost_usd: "$0.123".into(),
-        cost_is_actual: true,
-        ..Default::default()
-    };
-    let cache = Cache::new(&context.default_cache);
-    cache
-        .save(
-            &key,
-            &Envelope {
-                record: Some(record.clone()),
-                response: Some(response()),
-            },
-        )
-        .unwrap();
-    for mode in [Mode::Agent, Mode::Human] {
-        let (code, out, err) = invoke(
-            &context,
-            &[
-                "transcript",
-                "create",
-                input.to_str().unwrap(),
-                "--model",
-                "nova-3",
-                "--no-tech-terms",
-            ],
-            mode,
-        )
-        .await;
-        assert_eq!(code, 0, "{err}");
-        assert!(out.contains("Saved speech"));
-        assert!(out.contains("nova-2"));
-        assert!(out.contains("OriginalVocabulary"));
-        assert!(!out.contains("WARN:"));
-        assert_eq!(cache.envelope(&key).unwrap().record, Some(record.clone()));
-    }
-    assert!(runner.calls.lock().unwrap().is_empty());
-}
+use cli_command_kit::Mode;
+use cli_deps::CancellationToken;
+use deepgram_transcribe_cli::entry;
+use deepgram_transcription::cache::{Cache, JobRecord, source_key};
+use std::sync::Arc;
+use support::{Programs, agent, context, human, run};
+
+const POINTER: &str = "Install the deepgram-transcribe skill using the Skills CLI:
+
+  npx skills add alexgorbatchev/deepgram-transcribe-cli --skill deepgram-transcribe
+
+Skill:
+
+  https://github.com/alexgorbatchev/deepgram-transcribe-cli/tree/main/skills/deepgram-transcribe
+";
+
 #[tokio::test]
 async fn metadata_and_invalid_arguments_have_no_filesystem_or_process_side_effects() {
     let root = tempfile::tempdir().unwrap();
-    let runner = Arc::new(Runner::default());
-    let context = context(root.path(), runner.clone());
+    let programs = Arc::new(Programs::default());
+    let context = context(root.path(), &programs);
     for args in [
         vec!["--version"],
+        vec!["-v"],
         vec!["skill"],
         vec!["--help"],
         vec!["transcript", "--help"],
-        vec!["job", "list", "--limit", "-1"],
-        vec!["dependency", "install", "extra"],
-        vec!["cache", "clear", "extra"],
-        vec!["transcript", "create"],
     ] {
-        let (code, out, err) = invoke(&context, &args, Mode::Agent).await;
-        if args == ["--version"] {
-            assert_eq!(code, 0);
-            assert_eq!(out, concat!(env!("CARGO_PKG_VERSION"), "\n"));
-        } else if args == ["skill"] {
-            assert_eq!(out, include_str!("../skills/deepgram-transcribe/SKILL.md"));
-        } else if args.contains(&"--help") {
-            assert_eq!(code, 0);
-            assert!(out.contains("skill"));
-        } else {
-            assert_eq!(code, 1);
-            assert!(out.is_empty());
-            assert!(!err.is_empty());
+        let outcome = agent(&context, &args).await;
+        assert_eq!(outcome.code, 0);
+        assert!(outcome.err.is_empty());
+        match args[0] {
+            "--version" | "-v" => {
+                assert_eq!(outcome.out, concat!(env!("CARGO_PKG_VERSION"), "\n"));
+            }
+            "skill" => assert_eq!(outcome.out, POINTER),
+            _ => assert!(outcome.out.contains("command: deepgram-transcribe")),
         }
     }
-    assert!(runner.calls.lock().unwrap().is_empty());
+    for (args, expected) in [
+        (vec!["--bogus"], "ERR: unknown flag: --bogus\n"),
+        (
+            vec!["transcript", "create", "a.wav", "--no-trim-silence"],
+            "ERR: unknown flag: --no-trim-silence\n",
+        ),
+        (vec!["-x"], "ERR: unknown shorthand flag: -x\n"),
+        (vec!["bogus"], "ERR: unknown command \"bogus\"\n"),
+        (
+            vec!["cache", "clear", "extra"],
+            "ERR: unexpected argument \"extra\"\n",
+        ),
+        (
+            vec!["dependency", "install", "extra"],
+            "ERR: unexpected argument \"extra\"\n",
+        ),
+        (
+            vec!["transcript", "create"],
+            "ERR: the following required arguments were not provided: <audio-file>\n",
+        ),
+        (
+            vec!["job", "list", "--limit", "few"],
+            "ERR: invalid value 'few' for '--limit <limit>': invalid digit found in string\n",
+        ),
+        (
+            vec!["transcript", "create", "a.wav", "--term"],
+            "ERR: a value is required for '--term <term>' but none was supplied\n",
+        ),
+    ] {
+        let outcome = agent(&context, &args).await;
+        assert_eq!(outcome.code, 1);
+        assert!(outcome.out.is_empty());
+        assert!(outcome.err.ends_with(expected), "{args:?}: {}", outcome.err);
+    }
+    assert_eq!(programs.calls(""), 0);
     assert!(!context.managed_bin.exists());
     assert!(!context.default_cache.exists());
 }
+
+#[tokio::test]
+async fn transcription_flags_are_validated_before_the_recording_is_read() {
+    let root = tempfile::tempdir().unwrap();
+    let programs = Arc::new(Programs::default());
+    let context = context(root.path(), &programs);
+    for (flags, expected) in [
+        (
+            &["--format", "xml"][..],
+            "unknown format \"xml\"; use markdown or json",
+        ),
+        (
+            &["--trim-mode", "loud"],
+            "unknown trim mode \"loud\"; use vad, silence or none",
+        ),
+        (&["--trim-padding", "-1"], "trim padding -1 is negative"),
+        (&["--trim-padding=NaN"], "trim padding NaN is negative"),
+        (
+            &["--vad-threshold", "1"],
+            "speech threshold 1 is outside (0, 1)",
+        ),
+        (
+            &["--vad-min-speech=-0.5"],
+            "minimum speech duration -0.5 is negative",
+        ),
+        (
+            &["--vad-min-silence", "NaN"],
+            "minimum silence duration NaN is negative",
+        ),
+        (
+            &["--trim-mode", "none", "--trim-padding", "1"],
+            "--trim-padding does not apply with --trim-mode none",
+        ),
+        (
+            &["--trim-mode", "silence", "--vad-min-speech", "0.4"],
+            "--vad-min-speech applies only with --trim-mode vad",
+        ),
+        (
+            &["--silence-duration", "3"],
+            "--silence-duration applies only with --trim-mode silence",
+        ),
+        (
+            &["--silence-threshold", "-30dB", "--trim-mode", "none"],
+            "--silence-threshold applies only with --trim-mode silence",
+        ),
+        (
+            &["--trim-mode", "SILENCE"],
+            "checking audio file \"absent.wav\": ",
+        ),
+    ] {
+        let mut args = vec!["transcript", "create", "absent.wav"];
+        args.extend(flags);
+        let outcome = agent(&context, &args).await;
+        assert_eq!(outcome.code, 1);
+        assert!(outcome.out.is_empty());
+        let expected = format!("ERR: {expected}");
+        assert!(outcome.err.starts_with(&expected), "{}", outcome.err);
+        assert_eq!(outcome.err.lines().count(), 1);
+    }
+    let input = root.path().join("talk.wav");
+    std::fs::write(&input, "audio").unwrap();
+    let input = input.to_str().unwrap();
+    for terms in ["absent.txt", ""] {
+        let args = ["transcript", "create", input, "--terms-file", terms];
+        let outcome = agent(&context, &args).await;
+        assert_eq!(outcome.code, 1);
+        assert_eq!(
+            outcome.err.contains("ERR: loading terms file: "),
+            !terms.is_empty()
+        );
+    }
+    let directory = root.path().to_str().unwrap();
+    let outcome = agent(&context, &["transcript", "create", directory]).await;
+    assert!(outcome.err.starts_with("ERR: reading audio file "));
+}
+
 #[tokio::test]
 async fn history_only_status_and_safe_clear_count_real_responses() {
     let root = tempfile::tempdir().unwrap();
-    let context = context(root.path(), Arc::new(Runner::default()));
+    let context = context(root.path(), &Arc::new(Programs::default()));
+    let outcome = agent(&context, &["job", "list"]).await;
+    assert_eq!(outcome.err, "INFO: No transcriptions have been made yet.\n");
     let cache = Cache::new(&context.default_cache);
     cache
         .save_record(JobRecord {
@@ -182,57 +167,88 @@ async fn history_only_status_and_safe_clear_count_real_responses() {
             ..Default::default()
         })
         .unwrap();
-    let (code, out, err) = invoke(&context, &["cache", "status"], Mode::Agent).await;
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("cached_responses: 0"));
+    let outcome = agent(&context, &["cache", "status"]).await;
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert!(outcome.out.starts_with("directory: "));
+    assert!(outcome.out.ends_with("cached_responses: 0\n"));
+    let outcome = human(&context, &["cache", "status"]).await;
+    assert!(outcome.out.ends_with("\nCached responses:  0\n"));
     std::fs::write(cache.directory().join("unrelated.json"), "retain").unwrap();
-    let (code, out, err) = invoke(&context, &["cache", "clear"], Mode::Agent).await;
-    assert_eq!(code, 0);
-    assert!(out.is_empty());
-    assert!(err.contains('1'));
+    let outcome = agent(&context, &["cache", "clear"]).await;
+    assert_eq!(outcome.code, 0);
+    assert!(outcome.out.is_empty());
+    assert!(
+        outcome
+            .err
+            .starts_with("OK: Deleted 1 cached response(s) from ")
+    );
     assert!(cache.directory().join("unrelated.json").exists());
-    let (code, out, err) = invoke(&context, &["job", "inspect", "absent"], Mode::Agent).await;
-    assert_eq!(code, 1);
-    assert!(out.is_empty());
-    assert!(err.contains("job list"));
-    assert_eq!(err.matches("ERR:").count(), 1);
+    let outcome = agent(&context, &["job", "inspect", "absent"]).await;
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.out.is_empty());
+    assert_eq!(
+        outcome.err,
+        "ERR: looking up \"absent\": no transcription job found matching request ID \"absent\"\n\
+         HINT: Run `deepgram-transcribe job list` to see the recordings that have been transcribed.\n"
+    );
+    let outcome = agent(&context, &["cache", "clear", "--cache-dir", "/"]).await;
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.err.starts_with("ERR: refusing to clear"));
 }
 
 #[tokio::test]
 async fn dependency_reports_and_explicit_package_actions_use_injected_runner() {
     for missing in [false, true] {
         let root = tempfile::tempdir().unwrap();
-        let runner = Arc::new(Runner {
+        let programs = Arc::new(Programs {
             missing,
             ..Default::default()
         });
-        let context = context(root.path(), runner.clone());
-        for mode in [Mode::Agent, Mode::Human] {
-            let (code, out, err) = invoke(&context, &["dependency", "list"], mode).await;
-            assert_eq!(code, 0, "{err}");
-            assert!(out.contains("ffmpeg"));
-            assert!(out.contains("ffprobe"));
-            assert!(out.contains(if missing { "not installed" } else { "7.1.1" }));
-        }
-        let (code, out, err) = invoke(&context, &["dependency", "install"], Mode::Agent).await;
-        assert!(out.is_empty());
-        if missing {
-            assert_eq!(code, 1);
-            assert!(err.contains("install manually"));
-            assert_eq!(err.matches("ERR:").count(), 1);
+        let context = context(root.path(), &programs);
+        let status = if missing {
+            "none\tnot installed"
         } else {
-            assert_eq!(code, 0, "{err}");
-            assert!(err.contains("already installed"));
+            "7.1.1\tok"
+        };
+        let outcome = agent(&context, &["dependency", "list"]).await;
+        assert_eq!(outcome.code, 0, "{}", outcome.err);
+        assert_eq!(
+            outcome.out,
+            format!(
+                "program\tneeds\tinstalled\tstatus\nffmpeg\t4.4\t{status}\nffprobe\t4.4\t{status}\n"
+            )
+        );
+        let outcome = human(&context, &["dependency", "list"]).await;
+        assert!(
+            outcome
+                .out
+                .contains("│ PROGRAM │ NEEDS │ INSTALLED │ STATUS")
+        );
+        let outcome = agent(&context, &["dependency", "install"]).await;
+        assert!(outcome.out.is_empty());
+        if missing {
+            assert_eq!(outcome.code, 1);
+            assert!(outcome.err.contains("install manually"));
+            assert_eq!(outcome.err.matches("ERR:").count(), 1);
+            assert!(outcome.err.ends_with(
+                "HINT: Install it yourself, then run `deepgram-transcribe dependency list` to check.\n"
+            ));
+        } else {
+            assert_eq!(outcome.code, 0, "{}", outcome.err);
+            assert_eq!(
+                outcome.err,
+                "OK: All required programs are already installed.\n"
+            );
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let (code, out, err) = invoke(&context, &["dependency", "update"], Mode::Agent).await;
-            assert!(out.is_empty());
+            let outcome = agent(&context, &["dependency", "update"]).await;
+            assert!(outcome.out.is_empty());
             if missing {
-                assert_eq!(code, 1);
+                assert_eq!(outcome.code, 1);
             } else {
-                assert_eq!(code, 0, "{err}");
-                assert!(err.contains("ffmpeg, ffprobe"));
+                assert_eq!(outcome.code, 0, "{}", outcome.err);
+                assert_eq!(outcome.err, "OK: Updated ffmpeg.\nOK: Updated ffprobe.\n");
             }
         }
     }
@@ -241,16 +257,16 @@ async fn dependency_reports_and_explicit_package_actions_use_injected_runner() {
 #[tokio::test]
 async fn native_completions_groups_and_output_failures_are_reported() {
     let root = tempfile::tempdir().unwrap();
-    let context = context(root.path(), Arc::new(Runner::default()));
+    let context = context(root.path(), &Arc::new(Programs::default()));
     for shell in ["bash", "zsh", "fish", "powershell"] {
         for descriptions in [true, false] {
             let mut args = vec!["completion", shell];
             if !descriptions {
                 args.push("--no-descriptions");
             }
-            let (code, out, err) = invoke(&context, &args, Mode::Agent).await;
-            assert_eq!(code, 0, "{err}");
-            assert!(out.contains("deepgram-transcribe"));
+            let outcome = agent(&context, &args).await;
+            assert_eq!(outcome.code, 0, "{}", outcome.err);
+            assert!(outcome.out.contains("deepgram-transcribe"));
         }
     }
     for args in [
@@ -262,15 +278,21 @@ async fn native_completions_groups_and_output_failures_are_reported() {
         vec!["dependency"],
         vec!["completion"],
     ] {
-        let (code, out, err) = invoke(&context, &args, Mode::Human).await;
-        assert_eq!(code, 0, "{err}");
+        let outcome = human(&context, &args).await;
+        assert_eq!(outcome.code, 0, "{}", outcome.err);
         let expected = match args.first().copied() {
             Some("help") => "job",
             Some(subject) => subject,
             None => "deepgram-transcribe",
         };
-        assert!(out.contains(expected), "{args:?}: {out}");
+        assert!(outcome.out.contains(expected), "{args:?}: {}", outcome.out);
     }
+    // People see the commands they look for; automated callers see all of them.
+    let people = human(&context, &["--help"]).await.out;
+    assert!(!people.contains("─ completion") && !people.contains("─ skill"));
+    let machines = agent(&context, &["--help"]).await.out;
+    assert!(machines.contains("- completion: ") && machines.contains("- skill: "));
+
     struct Broken;
     impl std::io::Write for Broken {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -322,33 +344,27 @@ fn native_binary_keeps_metadata_streams_and_runtime_errors_separate() {
             .env_remove("DEEPGRAM_API_KEY")
             .output()
             .unwrap();
-        if args.first() == Some(&"--version") {
-            assert_eq!(
-                output.stdout,
-                concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes()
-            );
-            assert!(output.status.success());
-            assert!(output.stderr.is_empty());
-        } else if args.first() == Some(&"skill") {
-            assert_eq!(
-                output.stdout,
-                include_bytes!("../skills/deepgram-transcribe/SKILL.md")
-            );
-            assert!(output.status.success());
-        } else if args.first() == Some(&"cache") {
-            assert!(output.status.success());
-            assert!(
-                String::from_utf8(output.stdout)
-                    .unwrap()
-                    .contains("cached_responses: 0")
-            );
-        } else {
-            assert_eq!(output.status.code(), Some(1));
-            assert!(output.stdout.is_empty());
-            if args.len() == 3 {
-                let error = String::from_utf8(output.stderr).unwrap();
-                assert_eq!(error.matches("ERR:").count(), 1);
-                assert!(!error.contains("Usage:"));
+        let out = String::from_utf8(output.stdout).unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        match args.as_slice() {
+            ["--version"] => {
+                assert_eq!(out, concat!(env!("CARGO_PKG_VERSION"), "\n"));
+                assert!(output.status.success());
+                assert!(err.is_empty());
+            }
+            ["skill"] => {
+                assert_eq!(out, POINTER);
+                assert!(output.status.success());
+            }
+            ["cache", "status"] => {
+                assert!(output.status.success());
+                assert!(out.contains("cached_responses: 0"));
+            }
+            args => {
+                assert_eq!(output.status.code(), Some(1));
+                assert!(out.is_empty());
+                assert_eq!(err.matches("ERR:").count(), 1);
+                assert_eq!(err.contains("Usage:"), args.len() == 2, "{err}");
             }
         }
     }
@@ -378,8 +394,8 @@ fn native_metadata_ignores_invalid_runtime_path_environment() {
 #[tokio::test]
 async fn cancelled_runtime_operations_do_not_clear_cache_or_probe_dependencies() {
     let root = tempfile::tempdir().unwrap();
-    let runner = Arc::new(Runner::default());
-    let context = context(root.path(), runner.clone());
+    let programs = Arc::new(Programs::default());
+    let context = context(root.path(), &programs);
     let cache = Cache::new(&context.default_cache);
     let record = JobRecord {
         sha256: source_key(b"keep"),
@@ -390,23 +406,11 @@ async fn cancelled_runtime_operations_do_not_clear_cache_or_probe_dependencies()
     let cancel = CancellationToken::new();
     cancel.cancel();
     for args in [["cache", "clear"], ["job", "list"], ["dependency", "list"]] {
-        let mut out = vec![];
-        let mut err = vec![];
-        let code = entry(
-            std::iter::once("deepgram-transcribe")
-                .chain(args)
-                .map(Into::into),
-            || Ok(context.clone()),
-            &mut out,
-            &mut err,
-            Mode::Agent,
-            &cancel,
-        )
-        .await;
-        assert_eq!(code, 130);
-        assert!(out.is_empty());
-        assert_eq!(String::from_utf8(err).unwrap().matches("ERR:").count(), 1);
+        let outcome = run(&context, &args, Mode::Agent, &cancel).await;
+        assert_eq!(outcome.code, 130);
+        assert!(outcome.out.is_empty());
+        assert_eq!(outcome.err.matches("ERR:").count(), 1);
     }
     assert_eq!(cache.records().unwrap(), vec![record]);
-    assert!(runner.calls.lock().unwrap().is_empty());
+    assert_eq!(programs.calls(""), 0);
 }

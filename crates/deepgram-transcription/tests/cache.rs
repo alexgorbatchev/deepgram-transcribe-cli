@@ -9,42 +9,128 @@ fn response() -> Response {
 }
 
 #[test]
-fn request_identity_includes_every_effective_option_and_field_boundaries() {
+fn request_keys_match_existing_caches_and_separate_every_field() {
     let base = RequestOptions::default();
-    let key = request_key(b"audio", &base).unwrap();
-    for options in [
-        RequestOptions {
-            utterances: !base.utterances,
-            ..base.clone()
-        },
-        RequestOptions {
-            punctuate: !base.punctuate,
-            ..base.clone()
-        },
-    ] {
-        assert_ne!(key, request_key(b"audio", &options).unwrap());
-    }
+    let key = |options: &RequestOptions, preparation| request_key(b"audio", options, preparation);
+    // Recorded from the last Go revision.
+    assert_eq!(
+        key(
+            &RequestOptions {
+                terms: vec![" Zed ".into(), "Alpha".into()],
+                ..base.clone()
+            },
+            "mono=true;trim=vad;padding=0.3;threshold=0.5;min_speech=0.25;min_silence=1"
+        ),
+        "9639cd279cb57b260cb91ccc59be814612a57f476dd2572324ea9228108e265b"
+    );
     let first = RequestOptions {
-        model: "nova-3a".into(),
-        language: "bc".into(),
+        model: "nova-3".into(),
+        language: "en".into(),
         ..base.clone()
     };
     let second = RequestOptions {
-        model: "nova-3ab".into(),
-        language: "c".into(),
+        model: "nova-3e".into(),
+        language: "n".into(),
         ..base.clone()
     };
+    let terms = |list: &[&str]| RequestOptions {
+        terms: list.iter().map(|term| (*term).to_owned()).collect(),
+        ..base.clone()
+    };
+    assert_ne!(key(&first, ""), key(&second, ""));
+    assert_ne!(key(&base, "trim=none"), key(&base, "trim=vad"));
+    assert_ne!(key(&base, ""), request_key(b"other audio", &base, ""));
     assert_ne!(
-        request_key(b"audio", &first).unwrap(),
-        request_key(b"audio", &second).unwrap()
+        key(&base, ""),
+        key(
+            &RequestOptions {
+                smart_format: false,
+                ..base.clone()
+            },
+            ""
+        )
     );
-    let normalized = RequestOptions {
-        model: " nova-3 ".into(),
-        terms: vec!["  ".into()],
-        ..base.clone()
+    assert_ne!(key(&terms(&["ab"]), ""), key(&terms(&["a", "b"]), ""));
+    assert_eq!(key(&terms(&["a", "b"]), ""), key(&terms(&["b", " a"]), ""));
+}
+
+#[test]
+fn envelopes_of_earlier_releases_stay_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path());
+    let write = |name: &str, value: serde_json::Value| {
+        let key = source_key(name.as_bytes());
+        let path = dir.path().join(format!("{key}.json"));
+        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        key
     };
-    assert_eq!(key, request_key(b"audio", &normalized).unwrap());
-    assert_ne!(key, request_key(b"other audio", &base).unwrap());
+    let key = write(
+        "go",
+        json!({
+            "record": {"request_id": "go", "filename": "talk.wav", "filepath": "/talk.wav", "source_sha256": "s",
+                "sha256": "", "timestamp": "2026-11-20T10:00:00.123456789-08:00", "duration_seconds": 3, "channels": 1,
+                "model": "nova-3", "language": "en", "preprocessed": true, "terms": null, "cost_usd": "$0.001"},
+            "response": {"metadata": {"request_id": "go", "duration": 3, "channels": 1, "models": null, "created": ""},
+                "results": {"channels": null, "utterances": null}},
+            "timeline": {"source_duration": 5, "kept": [{"start": 1, "end": 4}]}
+        }),
+    );
+    let envelope = cache.envelope(&key).unwrap();
+    assert!(!envelope.untimed());
+    let timeline = envelope.timeline.clone().unwrap();
+    assert_eq!(timeline.kept.unwrap()[0].end, 4.0);
+    let record = envelope.record.unwrap();
+    assert_eq!(record.sha256, key);
+    assert_eq!(record.language, "en");
+    assert_eq!(
+        record.timestamp.unwrap().to_rfc3339(),
+        "2026-11-20T10:00:00.123456789-08:00"
+    );
+    cache.save_record(record).unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(format!("{key}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(
+        stored["record"]["timestamp"],
+        "2026-11-20T10:00:00.123456789-08:00"
+    );
+    assert_eq!(stored["timeline"]["source_duration"], 5.0);
+    assert!(stored["record"].get("terms").is_none());
+    assert!(stored["record"].get("cost_is_actual").is_none());
+
+    let untimed = write(
+        "untimed",
+        json!({"record": {"timestamp": "0001-01-01T00:00:00Z", "preprocessed": true, "source_sha256": "u"},
+            "response": {"results": {}}}),
+    );
+    let envelope = cache.envelope(&untimed).unwrap();
+    assert!(envelope.untimed());
+    assert_eq!(envelope.record.as_ref().unwrap().timestamp, None);
+    cache.save(&untimed, &envelope).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(format!("{untimed}.json"))).unwrap();
+    assert!(text.contains("0001-01-01T00:00:00Z") && !text.contains("timeline"));
+    assert!(cache.find_source("u").unwrap().response.is_some());
+
+    let empty = write("empty", json!({"record": null, "response": null}));
+    assert!(cache.response(&empty).is_err());
+    let partial = write("partial", json!({"metadata": {"request_id": "raw"}}));
+    assert_eq!(cache.response(&partial).unwrap().metadata.request_id, "raw");
+}
+
+#[cfg(unix)]
+#[test]
+fn rewritten_entries_keep_their_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path());
+    let key = source_key(b"shared");
+    cache.save_response(&key, &response()).unwrap();
+    let path = dir.path().join(format!("{key}.json"));
+    let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(), 0o600);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    cache.save_response(&key, &response()).unwrap();
+    assert_eq!(mode(), 0o644);
 }
 
 #[test]

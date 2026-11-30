@@ -2,13 +2,13 @@ use cli_command_kit::Mode;
 use deepgram_transcribe_cli::{args, entry};
 use tokio_util::sync::CancellationToken;
 
+/// The file `skill` points agents at. The binary does not carry it.
+const SKILL: &str = include_str!("../skills/deepgram-transcribe/SKILL.md");
+
 #[tokio::test]
-async fn canonical_embedded_skill_and_every_help_path_match_live_interface_offline() {
-    let omissions = cli_command_kit::skill_omissions(
-        &args::command(Mode::Agent),
-        &args::help_options(),
-        args::SKILL,
-    );
+async fn published_skill_and_every_help_path_match_live_interface_offline() {
+    let omissions =
+        cli_command_kit::skill_omissions(&args::command(Mode::Agent), &args::help_options(), SKILL);
     assert!(omissions.is_empty(), "{omissions:#?}");
     let mut tree = args::command(Mode::Agent);
     tree.build();
@@ -65,7 +65,8 @@ async fn canonical_embedded_skill_and_every_help_path_match_live_interface_offli
             .await,
             0
         );
-        assert_eq!(out, args::SKILL.as_bytes());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("npx skills add alexgorbatchev/deepgram-transcribe-cli "));
     }
 }
 
