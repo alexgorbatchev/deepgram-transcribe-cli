@@ -39,6 +39,6 @@ This repository provides `deepgram-transcribe` and its internal `crates/deepgram
 - Report byte changes separately from duration. Missing/outdated tools or probe errors fall back to original audio; processing errors and cancellation fail. Retain RAII cleanup across upload, output and cache errors.
 - `JobRecord::preprocessed`, labeled `preprocessing_requested`, records whether prepared audio was uploaded. Use the selected upload path for MIME detection.
 - Derive managed child PATH without modifying process-wide environment. Invoke host package managers only for explicit dependency install/update. Keep native paths for filesystem work and shared home folding for display.
-- Any runtime-result change requires a corresponding behavioral test change and at least 90% owned-source line coverage. Keep red/green and genuine source-disable/byte-exact-restore evidence under `.tmp/`; scope formatting to this package.
+- For executable behavior changes, add or update meaningful behavioral tests and apply the coverage scope and metrics in the `programming` skill. Keep red/green and genuine source-disable/byte-exact-restore evidence under `.tmp/`; scope formatting to this package.
 - Use local HTTP fixtures, isolated caches and injected program runners. Never make paid API requests, install packages, read user credentials or run actual preprocessing as an automated-test shortcut.
 - Never publish releases, tags, packages or deployments automatically without explicit user authorization. Keep standing rules here and migration evidence separately.
